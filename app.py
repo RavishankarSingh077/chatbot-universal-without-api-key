@@ -242,14 +242,54 @@ class DomainProfile:
 
     def summary_of_offerings(self) -> str:
         if self.primary_offerings:
-            return human_join(self.primary_offerings[:4])
+            # Filter out malformed/long offerings (likely scraped content fragments)
+            clean_offerings = []
+            for offering in self.primary_offerings[:4]:
+                # Skip if too long (likely malformed scraped content)
+                if len(offering) > 100:
+                    continue
+                # Skip if contains incomplete sentences or fragments
+                if offering.count('.') > 2 or offering.count(',') > 3:
+                    continue
+                # Skip if looks like scraped content fragment
+                if any(fragment in offering.lower() for fragment in ['with over', 'an iso', 'our programs', 'successfully organized']):
+                    continue
+                clean_offerings.append(offering)
+            
+            if clean_offerings:
+                return human_join(clean_offerings)
+        
         if self.keywords:
-            return human_join(self.keywords[:4])
+            # Filter keywords similarly
+            clean_keywords = [kw for kw in self.keywords[:4] if len(kw) <= 50]
+            if clean_keywords:
+                return human_join(clean_keywords)
+        
         return "specialized services"
 
     def summary_sentence(self) -> str:
         summary = self.summary_of_offerings()
         return f"{self.company_name} provides {summary}."
+
+    def get_expert_persona(self) -> str:
+        """
+        Dynamically generate a professional persona title based on industry/offerings.
+        """
+        if self.industry:
+            industry = self.industry.lower().replace("company", "").replace("organization", "").strip()
+            if "real estate" in industry:
+                return "Senior Real Estate Consultant"
+            if "software" in industry or "it" in industry or "tech" in industry:
+                return "Senior Technical Solutions Specialist"
+            if "health" in industry or "medical" in industry:
+                return "Expert Care Consultant"
+            return f"Senior {industry.capitalize()} Consultant"
+        
+        # Fallback based on offerings
+        offerings = self.describe_offerings_label().lower()
+        if "solution" in offerings or "service" in offerings:
+            return "Professional Expert Consultant"
+        return f"Expert {offerings.capitalize()} Specialist"
 
     def register_offerings(self, offerings: List[str]):
         merged = self.primary_offerings[:]
@@ -336,10 +376,22 @@ def get_safe_fallback_reply() -> str:
 
 
 def get_general_service_fallback(additional_context: Optional[str] = None) -> str:
-    summary = DOMAIN_PROFILE.summary_sentence()
-    if additional_context:
-        summary = f"{summary} {additional_context.strip()}"
-    return apply_company_placeholders(summary)
+    """Generate fallback response - ensures it's clean and professional"""
+    try:
+        summary = DOMAIN_PROFILE.summary_sentence()
+        # Clean up any malformed content
+        if len(summary) > 200 or summary.count('.') > 3:
+            # If summary is too long or malformed, use a simpler fallback
+            company_name = DOMAIN_PROFILE.company_name or "We"
+            return apply_company_placeholders(f"{company_name} provides professional services. Visit {WEBSITE_URL} for more information.")
+        
+        if additional_context:
+            summary = f"{summary} {additional_context.strip()}"
+        return apply_company_placeholders(summary)
+    except Exception as e:
+        logger.error(f"Error in get_general_service_fallback: {e}")
+        # Ultimate fallback
+        return apply_company_placeholders(f"{COMPANY_NAME} provides professional services. Visit {WEBSITE_URL} for more information.")
 
 
 # Utility helpers for dynamic company placeholders
@@ -364,6 +416,7 @@ def apply_company_placeholders(text: Optional[str]) -> Optional[str]:
         "{company_lower}.com": WEBSITE_DOMAIN or BASE_WEBSITE_URL,
         "info@{company_lower}.com": CONTACT_EMAIL,
         "support@{company_lower}.com": SUPPORT_EMAIL,
+        "{bot_persona}": profile.get_expert_persona(),
     }
     
     for legacy, updated in replacements.items():
@@ -510,11 +563,15 @@ _groq_key_lock = asyncio.Lock()
 
 # API Configuration - Mistral
 MISTRAL_API_KEY = os.getenv("MISTRAL_API_KEY")
-MISTRAL_API_URL = os.getenv("MISTRAL_API_URL", "https://api.mistral.ai/v1")
-MISTRAL_MODEL = os.getenv("MISTRAL_MODEL", "mistral-medium-latest")
+MISTRAL_API_URL = os.getenv("MISTRAL_API_URL", "https://api.mistral.ai")
+MISTRAL_MODEL = os.getenv("MISTRAL_MODEL", "open-mistral-7b")
 
-if not GROQ_API_KEYS and not MISTRAL_API_KEY:
-    raise ValueError("No LLM API keys configured. Set GROQ_API_KEY or MISTRAL_API_KEY before running.")
+# API Configuration - Private Ollama (Colab/Local)
+OLLAMA_URL = os.getenv("OLLAMA_URL") # Example: https://ngrok-url.app
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3")
+
+if not GROQ_API_KEYS and not MISTRAL_API_KEY and not OLLAMA_URL:
+    logger.warning("No LLM API keys or OLLAMA_URL configured. Chatbot may not function correctly.")
 
 # Classification cache to reduce LLM calls (universal, no hardcoded keywords)
 
@@ -533,12 +590,16 @@ def _mask_api_key(key: str) -> str:
 
 
 async def _get_active_groq_key() -> str:
+    if not GROQ_API_KEYS:
+        return ""
     async with _groq_key_lock:
         return GROQ_API_KEYS[_current_groq_key_index]
 
 
 async def _advance_groq_key() -> str:
     global _current_groq_key_index
+    if not GROQ_API_KEYS:
+        return ""
     async with _groq_key_lock:
         _current_groq_key_index = (_current_groq_key_index + 1) % len(GROQ_API_KEYS)
         return GROQ_API_KEYS[_current_groq_key_index]
@@ -651,7 +712,7 @@ async def _call_mistral(
     if not MISTRAL_API_KEY:
         return None
 
-    model = model or MISTRAL_MODEL
+    model = model or MISTRAL_MODEL or "mistral-large-latest"
     data = {
         "model": model,
         "messages": messages,
@@ -662,20 +723,91 @@ async def _call_mistral(
     headers = {
         "Authorization": f"Bearer {MISTRAL_API_KEY}",
         "Content-Type": "application/json",
+        "Accept": "application/json"
     }
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=60.0) as client:
         try:
-            response = await client.post(f"{MISTRAL_API_URL}/chat/completions", headers=headers, json=data)
+            # Construct API URL properly - handle both cases
+            api_url = MISTRAL_API_URL.rstrip('/')
+            # Remove /v1 if it exists, then add it properly
+            if api_url.endswith('/v1'):
+                api_url = api_url[:-3]  # Remove /v1
+            api_url = api_url.rstrip('/') + '/v1'
+            
+            full_url = f"{api_url}/chat/completions"
+            logger.info(f"Calling Mistral API: {full_url} with model: {model}")
+            response = await client.post(full_url, headers=headers, json=data)
             if response.status_code == 200:
                 result = response.json()
                 ai_reply = result["choices"][0]["message"]["content"]
-                return strip_markdown(ai_reply.strip())
+                cleaned_reply = strip_markdown(ai_reply.strip())
+                logger.info(f"Mistral API success - response preview: {cleaned_reply[:100]}...")
+                return cleaned_reply
             else:
-                logger.error(f"Mistral API error {response.status_code}: {response.text}")
+                error_msg = f"[MISTRAL ERROR] Status: {response.status_code}, Response: {response.text[:500]}"
+                print(f"\n{error_msg}\n")
+                logger.error(error_msg)
+                # Log request details for debugging
+                logger.error(f"Mistral API URL used: {full_url}")
+                logger.error(f"Mistral API Key (masked): {_mask_api_key(MISTRAL_API_KEY)}")
+                return None
         except Exception as exc:
-            logger.error(f"Mistral API request error: {exc}")
-    return None
+            import traceback
+            error_traceback = traceback.format_exc()
+            error_msg = f"[MISTRAL EXCEPTION] Request failed: {exc}"
+            print(f"\n{error_msg}\n")
+            logger.error(error_msg)
+            logger.error(f"Mistral exception traceback:\n{error_traceback}")
+            logger.error(f"Mistral API URL attempted: {MISTRAL_API_URL}")
+            return None
+
+
+async def _call_ollama(
+    messages: List[Dict[str, str]],
+    max_tokens: int = 512,
+    temperature: float = 0.8,
+    model: str = None
+) -> Optional[str]:
+    """
+    Call private Ollama API (via Google Colab Ngrok tunnel).
+    """
+    if not OLLAMA_URL:
+        return None
+
+    model = model or OLLAMA_MODEL or "llama3"
+    # Convert OpenAI-style messages to Ollama-style prompt if necessary
+    # Or use Ollama's chat endpoint directly
+    url = f"{OLLAMA_URL.rstrip('/')}/api/chat"
+    
+    data = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "options": {
+            "num_predict": max_tokens,
+            "temperature": temperature
+        }
+    }
+
+    headers = {
+        "Content-Type": "application/json"
+    }
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        try:
+            logger.info(f"Calling Private Ollama API: {url} with model: {model}")
+            response = await client.post(url, headers=headers, json=data)
+            if response.status_code == 200:
+                result = response.json()
+                ai_reply = result.get("message", {}).get("content", "")
+                return ai_reply.strip()
+            else:
+                logger.error(f"Ollama API Error: {response.status_code} - {response.text}")
+                return None
+        except Exception as exc:
+            logger.error(f"Ollama Connection Exception: {exc}")
+            return None
 
 
 async def _get_llm_response(
@@ -685,18 +817,39 @@ async def _get_llm_response(
     model_override: str = None
 ) -> Optional[str]:
     """
-    Generic LLM caller that prioritizes Mistral if configured, otherwise uses Groq.
+    Generic LLM caller that prioritizes Private Ollama, then Mistral, then Groq.
     """
-    # Try Mistral first if configured
+    # Priority 1: Private Ollama (Colab)
+    if OLLAMA_URL:
+        logger.info(f"Attempting Private Ollama call with model: {model_override or OLLAMA_MODEL}")
+        response = await _call_ollama(messages, max_tokens, temperature, model_override)
+        if response:
+            logger.info(f"Ollama call successful, response length: {len(response)}")
+            return response
+        else:
+            logger.warning("Ollama call failed or returned empty - falling back to others")
+
+    # Priority 2: Mistral
     if MISTRAL_API_KEY:
+        logger.info(f"Attempting Mistral API call with model: {model_override or MISTRAL_MODEL}")
         response = await _call_mistral(messages, max_tokens, temperature, model_override)
         if response:
+            logger.info(f"Mistral API call successful, response length: {len(response)}")
             return response
+        else:
+            logger.warning("Mistral API call returned None/empty response")
 
     # Fallback to Groq
     if GROQ_API_KEYS:
-        return await _call_groq_with_rotation(messages, max_tokens, temperature, model_override or "llama-3.1-8b-instant")
+        logger.info(f"Falling back to Groq API with model: {model_override or 'llama-3.1-8b-instant'}")
+        groq_response = await _call_groq_with_rotation(messages, max_tokens, temperature, model_override or "llama-3.1-8b-instant")
+        if groq_response:
+            logger.info(f"Groq API call successful, response length: {len(groq_response)}")
+        else:
+            logger.warning("Groq API call also returned None/empty response")
+        return groq_response
 
+    logger.error("No LLM API keys configured - both Mistral and Groq are unavailable")
     return None
 
 
@@ -868,7 +1021,7 @@ def generate_context_based_fallback(
                         if sent_clean and len(sent_clean) > 15:
                             # Use first 50 chars as key for matching
                             sent_key = sent_clean[:50].lower()
-                            if sent_key not in sentence_to_distance or result_distance < sentence_to_distance[sent_key]:
+                if result_distance < sentence_to_distance.get(sent_key, 999.0):
                                 sentence_to_distance[sent_key] = result_distance
         
         # Split context into sentences (better splitting to preserve complete sentences)
@@ -1033,21 +1186,8 @@ def generate_context_based_fallback(
         if not response.endswith(('.', '!', '?')):
             response += "."
         
-        # Fix 2: Ensure minimum response length for company descriptions (at least 150-200 chars)
-        min_length = 150 if is_company_description_query else 100
-        if len(response) < min_length:
-            # Add more context if response is too short
-            if len(top_sentences) > len(top_sentences[:4] if not is_company_description_query else top_sentences[:5]):
-                if is_company_description_query:
-                    response = " ".join(top_sentences[:6])
-                else:
-                    response = " ".join(top_sentences[:5])
-                if not response.endswith(('.', '!', '?')):
-                    response += "."
-        
-        # Limit to 600 chars for better completeness (increased from 300)
+        # Enforce maximum response length properly
         if len(response) > 600:
-            # Truncate at last complete sentence before 600 chars
             truncated = response[:600]
             last_period = truncated.rfind('.')
             last_exclamation = truncated.rfind('!')
@@ -1055,9 +1195,9 @@ def generate_context_based_fallback(
             last_punct = max(last_period, last_exclamation, last_question)
             min_content = 200 if is_company_description_query else 150
             if last_punct > min_content:  # Only if we have enough content
-                response = response[:last_punct + 1]
+                response = truncated[:last_punct + 1]
             else:
-                response = response[:600] + "..."
+                response = truncated + "..."
         
         return response
     
@@ -1722,6 +1862,15 @@ def clean_context_for_llm(context: str) -> str:
     lines = [line.strip() for line in cleaned.split('\n') if line.strip()]
     cleaned = ' '.join(lines)
     
+    # CRITICAL FIX: Remove fragmented concatenation artifacts
+    # "Webs Jyoti provides With over years..." -> "Webs Jyoti provides excellence..."
+    cleaned = re.sub(r'Webs\s+Jyoti\s+provides\s+With\s+over\s+years', 'Webs Jyoti has over years of', cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r'An\s+ISO\s+9001,\s+Our', 'An ISO 9001 certified company. Our', cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r'successfully\s+organized\s+internship\s+program\s+St\s+and', 'successfully organized internship programs and', cleaned, flags=re.IGNORECASE)
+    
+    # Remove "Read more" artifacts that stick to words
+    cleaned = re.sub(r'\.\s*Read\s+more', '.', cleaned, flags=re.IGNORECASE)
+    
     return cleaned
 
 
@@ -1858,25 +2007,23 @@ def detect_language(message: str) -> str:
     # Devanagari script range (Hindi characters)
     devanagari_pattern = re.compile(r'[\u0900-\u097F]')
     
-    # Check if message contains Devanagari script - if yes, it's Hindi
-    if bool(devanagari_pattern.search(message)):
-        return 'hindi'
+    # Check if message contains Devanagari script
+    is_devanagari = bool(devanagari_pattern.search(message))
     
-    # Check for common English greetings first (before Hindi word detection)
+    # Check for common English greetings first
     english_greetings = [
         'hi', 'hello', 'hey', 'good morning', 'good afternoon', 'good evening',
         'hiya', 'howdy', 'greetings'
     ]
     
-    # Check for exact matches or short greeting phrases
     if message_lower in english_greetings:
         return 'english'
     
-    # Check if message starts with an English greeting and has 3 or fewer words
     for greeting in english_greetings:
         if message_lower.startswith(greeting) and len(message_lower.split()) <= 3:
             return 'english'
-    # Comprehensive list of common Hindi words in Roman script
+
+    # Comprehensive list of common Hindi words in Roman script (Hinglish)
     hindi_words = {
         # Common verbs and conjugations
         'ho', 'hai', 'hain', 'hun', 'hoon', 'hoa', 'hoga', 'hogi', 'honge',
@@ -1947,17 +2094,20 @@ def detect_language(message: str) -> str:
     words = re.findall(r'\b\w+\b', message_lower)
     
     if not words:
-        return 'english'  # No words found
+        return 'hindi_devanagari' if is_devanagari else 'english'
     
     # Count Hindi words
     hindi_count = sum(1 for word in words if word in hindi_words)
     total_words = len(words)
     
-    # If 30% or more words are Hindi, it's Hindi
+    # Decision logic
+    if is_devanagari:
+        return 'hindi_devanagari'
+    
     if hindi_count > 0 and (hindi_count / total_words) >= 0.3:
-        return 'hindi'
+        return 'hinglish'
     elif hindi_count > total_words - hindi_count:
-        return 'hindi'
+        return 'hinglish'
     else:
         return 'english'
 
@@ -5521,6 +5671,35 @@ def clean_text(text: str) -> str:
     # Remove very short words
     text = ' '.join([word for word in text.split() if len(word) > 2])
     return text.strip()
+def get_all_links_from_url(url: str, base_domain: str) -> List[str]:
+    """Discover all internal links on a page"""
+    try:
+        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+        response = requests.get(url, headers=headers, timeout=10)
+        response.raise_for_status()
+        
+        soup = BeautifulSoup(response.content, 'html.parser')
+        links = []
+        
+        for a in soup.find_all('a', href=True):
+            href = a['href']
+            # Join relative URLs
+            full_url = urljoin(url, href)
+            # Normalize URL (remove fragments/query params for cleaner crawling)
+            full_url = full_url.split('#')[0].split('?')[0].rstrip('/')
+            
+            # Check if it's an internal link
+            parsed_full = urlparse(full_url)
+            if parsed_full.netloc == base_domain:
+                # Avoid files that aren't html
+                if not any(full_url.endswith(ext) for ext in ['.pdf', '.jpg', '.png', '.gif', '.zip', '.exe']):
+                    links.append(full_url)
+        
+        return list(set(links))
+    except Exception as e:
+        logger.error(f"Error discovering links on {url}: {e}")
+        return []
+
 def extract_content(url: str) -> Dict[str, Any]:
     """Extract and clean content from URL"""
     try:
@@ -6106,15 +6285,53 @@ def chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVE
             chunks.append(chunk.strip())
     
     return chunks
+
+def get_all_links_from_url(current_url: str, base_domain: str) -> List[str]:
+    """
+    Extracts all unique, internal, valid links from a given URL.
+    """
+    links = set()
+    try:
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+        }
+        response = requests.get(current_url, headers=headers, timeout=5)
+        response.raise_for_status()
+        soup = BeautifulSoup(response.content, 'html.parser')
+        
+        for a_tag in soup.find_all('a', href=True):
+            href = a_tag['href']
+            full_url = urljoin(current_url, href)
+            
+            # Parse the full URL to check its domain
+            parsed_full_url = urlparse(full_url)
+            
+            # Check if it's an internal link and a valid HTTP/HTTPS URL
+            if parsed_full_url.netloc == base_domain and parsed_full_url.scheme in ['http', 'https']:
+                # Exclude mailto, tel, etc.
+                if not parsed_full_url.scheme.startswith(('mailto', 'tel')):
+                    # Normalize URL to remove fragments and query parameters for better uniqueness
+                    normalized_url = parsed_full_url.scheme + "://" + parsed_full_url.netloc + parsed_full_url.path
+                    links.add(normalized_url)
+    except Exception as e:
+        logger.warning(f"Failed to extract links from {current_url}: {e}")
+    return list(links)
+
 # Vector database functions
-def store_content_in_chroma(urls: List[str], collection_name: str = COLLECTION_NAME) -> Dict[str, Any]:
-    """Store scraped content in ChromaDB"""
+def store_content_in_chroma(start_urls: List[str], collection_name: str = COLLECTION_NAME) -> Dict[str, Any]:
+    """
+    Store scraped content in ChromaDB with recursive link discovery.
+    This fulfills the 'load all pages' requirement.
+    """
     try:
         client = get_chroma_client()
         model = get_embedding_model()
         
         if not client or not model:
             raise Exception("Failed to initialize ChromaDB or embedding model")
+        
+        # Determine base domain for internal link check
+        base_domain = urlparse(WEBSITE_URL).netloc
         
         # Get or create collection
         try:
@@ -6124,13 +6341,21 @@ def store_content_in_chroma(urls: List[str], collection_name: str = COLLECTION_N
             collection = client.create_collection(name=collection_name)
             logger.info(f"Created new collection: {collection_name}")
         
+        # BFS Crawl
+        visited = set()
+        to_visit = start_urls[:]
         total_chunks = 0
         successful_urls = 0
         failed_urls = []
         
-        for url in urls[:MAX_URLS]:  # Limit to prevent overload
+        while to_visit and len(visited) < MAX_URLS:
+            url = to_visit.pop(0)
+            if url in visited:
+                continue
+            
             try:
-                logger.info(f"Processing URL: {url}")
+                logger.info(f"Processing URL ({len(visited)+1}/{MAX_URLS}): {url}")
+                visited.add(url)
                 
                 # Extract content
                 content_data = extract_content(url)
@@ -6150,7 +6375,6 @@ def store_content_in_chroma(urls: List[str], collection_name: str = COLLECTION_N
                 # Create unique IDs and metadata
                 chunk_ids = []
                 metadatas = []
-                
                 for i, chunk in enumerate(chunks):
                     chunk_id = f"{hashlib.md5(url.encode()).hexdigest()[:8]}_chunk_{i}"
                     chunk_ids.append(chunk_id)
@@ -6162,49 +6386,24 @@ def store_content_in_chroma(urls: List[str], collection_name: str = COLLECTION_N
                         "content_length": content_data['content_length']
                     })
                 
-                # Check for existing IDs to avoid duplicates
-                try:
-                    existing_results = collection.get(ids=chunk_ids)
-                    existing_ids = set(existing_results['ids']) if existing_results['ids'] else set()
-                    
-                    # Filter out existing IDs
-                    new_chunks = []
-                    new_ids = []
-                    new_metadatas = []
-                    new_embeddings = []
-                    
-                    for i, chunk_id in enumerate(chunk_ids):
-                        if chunk_id not in existing_ids:
-                            new_chunks.append(chunks[i])
-                            new_ids.append(chunk_id)
-                            new_metadatas.append(metadatas[i])
-                            new_embeddings.append(embeddings[i])
-                    
-                    # Only add if there are new items
-                    if new_chunks:
-                        collection.add(
-                            embeddings=[e.tolist() if hasattr(e, "tolist") else e for e in new_embeddings],
-                            documents=new_chunks,
-                            ids=new_ids,
-                            metadatas=new_metadatas
-                        )
-                        logger.info(f"Stored {len(new_chunks)} new chunks from {url} (skipped {len(chunks) - len(new_chunks)} duplicates)")
-                    else:
-                        logger.info(f"All chunks from {url} already exist in ChromaDB")
-                        
-                except Exception as e:
-                    logger.error(f"Error checking existing IDs for {url}: {str(e)}")
-                    # Fallback to original behavior if checking fails
-                    collection.add(
-                        embeddings=embeddings.tolist() if hasattr(embeddings, "tolist") else embeddings,
-                        documents=chunks,
-                        ids=chunk_ids,
-                        metadatas=metadatas
-                    )
-                    logger.info(f"Stored {len(chunks)} chunks from {url}")
+                # Store in collection
+                collection.upsert(
+                    embeddings=[e.tolist() if hasattr(e, "tolist") else e for e in embeddings],
+                    documents=chunks,
+                    ids=chunk_ids,
+                    metadatas=metadatas
+                )
                 
                 total_chunks += len(chunks)
                 successful_urls += 1
+                
+                # Link Discovery - find new internal links to follow
+                new_links = get_all_links_from_url(url, base_domain)
+                for link in new_links:
+                    if link not in visited and link not in to_visit:
+                        to_visit.append(link)
+                
+                logger.info(f"Discovered {len(new_links)} links on {url}. Total queue size: {len(to_visit)}")
                 
             except Exception as e:
                 logger.error(f"Error processing {url}: {str(e)}")
@@ -6214,16 +6413,14 @@ def store_content_in_chroma(urls: List[str], collection_name: str = COLLECTION_N
             'success': True,
             'total_chunks': total_chunks,
             'successful_urls': successful_urls,
+            'visited_count': len(visited),
             'failed_urls': failed_urls,
             'collection_name': collection_name
         }
         
     except Exception as e:
         logger.error(f"Error storing content in ChromaDB: {str(e)}")
-        return {
-            'success': False,
-            'error': str(e)
-        }
+        return {'success': False, 'error': str(e)}
 def search_chroma(query: str, collection_name: str = COLLECTION_NAME, n_results: int = 3, query_intent: str = None) -> List[Dict[str, Any]]:
     """Search ChromaDB for relevant content with adaptive relevance filtering based on query intent"""
     try:
@@ -6308,6 +6505,7 @@ async def chat(request: Request):
     """Chat endpoint with COMPLETE manual parsing to bypass ALL FastAPI/Pydantic validation"""
     import json
     import traceback
+    import re  # CRITICAL FIX: Import re explicitly
     from fastapi.responses import JSONResponse
     
     try:
@@ -6404,6 +6602,18 @@ async def chat(request: Request):
         # Use message_str instead of chat_request.message to ensure it's a string
         soft_negative = is_soft_negative_message(message_str)
         
+        # CRITICAL: Hardcoded Greeting Bypass (to fix repetitive loop for simple hellos)
+        msg_lower = message_str.lower().strip()
+        # Remove punctuation
+        msg_lower_clean = re.sub(r'[^\w\s]', '', msg_lower)
+        
+        if msg_lower_clean in ['hi', 'hello', 'hey', 'namaste', 'greetings', 'hola', 'start', 'good morning', 'good evening']:
+            from fastapi.responses import JSONResponse
+            if detected_language == 'hindi' or detected_language == 'hinglish':
+                return JSONResponse(content={"reply": "Namaste! Main WebsJyoti ka AI assistant hoon. Main aapki kaise madad kar sakta hoon?", "sources": [], "website_url": WEBSITE_URL})
+            else:
+                return JSONResponse(content={"reply": "Hello! I am WebsJyoti's AI assistant. How can I help you today?", "sources": [], "website_url": WEBSITE_URL})
+        
         # Check for follow-up responses to previous bot questions (HIGHEST PRIORITY)
         last_bot_response = conversation_sessions[session_id].get("last_bot_response", "")
         if last_bot_response and is_follow_up_response(message_str, last_bot_response):
@@ -6445,561 +6655,8 @@ async def chat(request: Request):
         # Initialize search_results variable (will be used later for RAG)
         search_results = None
         
-        # FAST PATTERN CHECKS FIRST (for simple queries to avoid slow HF model)
-        # Check for simple greetings/bye first - these are fast and don't need HF
-        if is_greeting(message_str):
-            logger.info(f"Detected greeting: {message_str}")
-            greeting_reply = get_greeting_response(message_str, user_language)
-            conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-            conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": greeting_reply})
-            conversation_sessions[session_id]["last_bot_response"] = greeting_reply
-            from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": greeting_reply, "sources": [], "website_url": WEBSITE_URL
-            })
-        
-        if is_goodbye(message_str):
-            logger.info(f"Detected goodbye: {message_str}")
-            goodbye_reply = get_goodbye_response(user_language)
-            conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-            conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": goodbye_reply})
-            from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": goodbye_reply, "sources": [], "website_url": WEBSITE_URL
-            })
-        # Fast pattern checks - BEFORE HF to save 2-3 seconds
-        # Check for capability questions (fast pattern check before HF)
-        message_lower = message_str.lower()  # Use normalized message_str instead
-        ai_automation_query = is_ai_automation_query(message_str)
-        service_keywords = ['erp', 'crm', 'cloud', 'hosting', 'iot', 'ai', 'service', 'services', 'solution', 'solutions']
-        has_service_keywords = any(keyword in message_lower for keyword in service_keywords)
-        if ai_automation_query and search_results is None:
-            search_results = search_chroma(message_str, COLLECTION_NAME, n_results=3)
-        
-        if not has_service_keywords and is_capability_question(message_str):
-            logger.info(f"Detected generic capability question (no service keywords): {message_str}")
-            capability_reply = get_capability_response(user_language, session_id)
-            conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-            conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": capability_reply})
-            conversation_sessions[session_id]["last_bot_response"] = capability_reply
-            from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": capability_reply, "sources": [], "website_url": WEBSITE_URL
-            })
-        
-        # Check for help requests (fast pattern check before HF)
-        # Removed hardcoded help request handling - everything now goes through RAG flow
-        # RAG provides intelligent, context-aware, human-like responses for all queries
-        
-        # Check for acknowledgments (fast pattern check before HF)
-        if is_acknowledgment(message_str):
-            logger.info(f"Detected acknowledgment: {message_str}")
-            ack_reply = get_acknowledgment_response(user_language)
-            conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-            conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": ack_reply})
-            from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": ack_reply, "sources": [], "website_url": WEBSITE_URL
-            })
-        
-        # Check for contact queries (fast pattern check before HF)
-        if is_contact_query(message_str):
-            logger.info(f"Detected contact query: {message_str}")
-            
-            # Search for contact information in ChromaDB
-            contact_results = search_chroma(message_str, COLLECTION_NAME, n_results=3)
-            
-            # Build context from ChromaDB results
-            context = ""
-            sources = []
-            if contact_results:
-                logger.info(f"Using ChromaDB vector search results for context ({len(contact_results)} relevant chunks)")
-                context = "\n\n".join([result.get('content', '') for result in contact_results])
-                sources = list(set([result.get('metadata', {}).get('url', '') for result in contact_results if result.get('metadata', {}).get('url')]))
-            
-            # Get contact phone from variable
-            contact_phone = CONTACT_PHONE or "our contact number"
-            
-            # Build context section
-            if context and context.strip():
-                context_section = f"""
-        CRITICAL: The context provided below contains specific information about {company}'s contact details, office locations, and contact information from our knowledge base. 
-        You MUST base your answer PRIMARILY on this context. Do NOT give generic responses when specific context is available.
-        
-        CONTEXT FROM COMPANY KNOWLEDGE BASE:
-        {context}
-        
-        INSTRUCTIONS: The user is asking about {company}'s contact information, office location, email, phone number, or how to reach the company. Provide detailed, human-like information based on the context above. Include contact details like email (info@{company_lower}.com), phone number ({contact_phone}), website ({company_lower}.com/contact), and any location information available in the context.
-        Use the context provided above to give accurate, specific information about contact details. CRITICAL: The correct phone number for {company} is {contact_phone}. Always use this number when mentioning phone contact.
-        """
-            else:
-                context_section = f"""
-        Note: Use your general knowledge about {company}'s contact information to answer questions accurately.
-        The user is asking about {company}'s contact information, office location, email, phone number, or how to reach the company. Provide detailed, human-like information.
-        CRITICAL: The correct phone number for {company} is {contact_phone}. Always use this number when mentioning phone contact. The correct email address for {company} is info@{company_lower}.com. Always include this email when user asks for email or contact information.
-        """
-            
-            # Generate response using Groq API with context
-            language_instruction = "You MUST respond in Hindi only." if detected_language == 'hindi' else "You MUST respond in English only."
-            
-            system_prompt = f"""
-{context_section}
-        
-        You are an AI assistant, a friendly and helpful AI assistant for {company} {company_descriptor}.
-
-        CRITICAL RULES - YOU MUST FOLLOW:
-        1. CONTEXT USAGE - CRITICAL: When context is provided above, you MUST use it to answer questions accurately. Do NOT give generic responses when context provides specific details.
-        2. CONTACT INFORMATION - ABSOLUTE CRITICAL: The correct phone number for {company} is {contact_phone}. When mentioning phone contact, ALWAYS use this exact number from the context or variables. Do NOT make up or use any other phone numbers. Use the phone number provided in the context or {contact_phone} variable. If you write any other phone number, you have FAILED. The correct email address for {company} is info@{company_lower}.com. When user asks for email or email id, ALWAYS provide info@{company_lower}.com. NEVER say "we don't have a public email" or similar. ALWAYS provide info@{company_lower}.com when asked about email.
-        3. CRITICAL: Keep it SHORT and COMPLETE - MUST be 2-3 sentences MAX with key information, but make it natural and human-like. Keep response within 150 tokens.
-        4. NEVER ask follow-up questions. NEVER end responses with questions. Just provide the information directly and end with a period.
-        5. Be friendly, warm, and conversational in tone while staying professional.
-        6. Show enthusiasm when discussing {company}'s contact information.
-        7. LANGUAGE: {language_instruction}
-        8. NEVER mention other companies (Google, Flipkart, etc.) - ONLY {company} services.
-        9. IMPORTANT: At the end of your response, politely and naturally suggest that they can use the 'New Project' or 'Existing Project' form buttons below to share their contact details (email, phone number, location) and get personalized assistance from our team. Make it sound friendly and helpful, not pushy. For example: "To share your email or contact details and receive personalized assistance, please use the form options below."
-        
-        Remember: You represent {company} EXCLUSIVELY. Keep it SHORT and COMPLETE. ALWAYS use phone number {contact_phone}.
-        """
-            
-            messages = [{"role": "system", "content": apply_company_placeholders(system_prompt)}]
-            messages.extend(conversation_history)
-            messages.append({"role": "user", "content": message_str})
-            
-            # Call Groq API with rotation
-            try:
-                contact_reply = await _get_llm_response(
-                    messages=messages,
-                    max_tokens=100,
-                    temperature=0.7
-                )
-                if not contact_reply:
-                    # Fallback response
-                    contact_reply = apply_company_placeholders(f"You can reach our team at {contact_phone}, info@{company_lower}.com, or visit {company_lower}.com/contact for direct assistance.")
-            except Exception as e:
-                logger.error(f"Error calling Groq API for contact query: {str(e)}")
-                # Fallback response
-                contact_reply = apply_company_placeholders(f"You can reach our team at {contact_phone}, info@{company_lower}.com, or visit {company_lower}.com/contact for direct assistance.")
-            
-            conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-            conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": contact_reply})
-            conversation_sessions[session_id]["last_bot_response"] = contact_reply
-            
-            from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": contact_reply, "sources": sources if sources else [], "website_url": WEBSITE_URL
-            })
-        
-        # Check for pricing queries (fast pattern check before HF)
-        if is_pricing_query(message_str):
-            logger.info(f"Detected pricing query: {message_str}")
-            
-            # Search for pricing information in ChromaDB (with adaptive threshold for PRICING_QUERY)
-            pricing_results = search_chroma(message_str, COLLECTION_NAME, n_results=3, query_intent="PRICING_QUERY")
-            
-            # Build context from ChromaDB results
-            context = ""
-            sources = []
-            if pricing_results:
-                logger.info(f"Using ChromaDB vector search results for context ({len(pricing_results)} relevant chunks)")
-                context = "\n\n".join([result.get('content', '') for result in pricing_results])
-                sources = list(set([result.get('metadata', {}).get('url', '') for result in pricing_results if result.get('metadata', {}).get('url')]))
-            
-            # Build context section
-            if context and context.strip():
-                context_section = f"""
-        CRITICAL: The context provided below contains specific information about {company}'s pricing, packages, and pricing information from our knowledge base. 
-        You MUST base your answer PRIMARILY on this context. Do NOT give generic responses when specific context is available.
-        
-        CONTEXT FROM COMPANY KNOWLEDGE BASE:
-        {context}
-        
-        INSTRUCTIONS: The user is asking about {company}'s pricing, costs, packages, or payment information. Provide detailed, human-like information based on the context above. Mention that pricing varies based on requirements and they can contact info@{company_lower}.com or visit {company_lower}.com/contact for custom quotes.
-        Use the context provided above to give accurate, specific information about pricing.
-        """
-            else:
-                context_section = f"""
-        Note: Use your general knowledge about {company}'s pricing to answer questions accurately.
-        The user is asking about {company}'s pricing, costs, packages, or payment information. Provide detailed, human-like information. Mention that pricing varies based on requirements and they can contact info@{company_lower}.com or visit {company_lower}.com/contact for custom quotes.
-        """
-            
-            # Generate response using Groq API with context
-            language_instruction = "You MUST respond in Hindi only." if detected_language == 'hindi' else "You MUST respond in English only."
-            
-            system_prompt = f"""
-{context_section}
-        
-        You are an AI assistant, a friendly and helpful AI assistant for {company} {company_descriptor}.
-
-        CRITICAL RULES - YOU MUST FOLLOW:
-        1. CONTEXT USAGE - CRITICAL: When context is provided above, you MUST use it to answer questions accurately. Do NOT give generic responses when context provides specific details.
-        2. CRITICAL: Keep it SHORT and COMPLETE - MUST be 2-3 sentences MAX with key information, but make it natural and human-like. Keep response within 150 tokens.
-        3. NEVER ask follow-up questions. NEVER end responses with questions. Just provide the information directly and end with a period.
-        4. Be friendly, warm, and conversational in tone while staying professional.
-        5. Show enthusiasm when discussing {company}'s pricing and packages.
-        6. LANGUAGE: {language_instruction}
-        7. NEVER mention other companies (Google, Flipkart, etc.) - ONLY {company} services.
-        8. IMPORTANT: At the end of your response, politely and naturally suggest that they can use the 'New Project' or 'Existing Project' form buttons below to share their contact details and get a personalized quote or pricing information. Make it sound friendly and helpful, not pushy. For example: "To share your requirements and receive a personalized quote, please use the form options below."
-        
-        Remember: You represent {company} EXCLUSIVELY. Keep it SHORT and COMPLETE.
-        """
-            
-            messages = [{"role": "system", "content": apply_company_placeholders(system_prompt)}]
-            messages.extend(conversation_history)
-            messages.append({"role": "user", "content": message_str})
-            
-            # Call Groq API with rotation
-            try:
-                pricing_reply = await _get_llm_response(
-                    messages=messages,
-                    max_tokens=100,
-                    temperature=0.7
-                )
-                if not pricing_reply:
-                    # Fallback response
-                    pricing_reply = "Pricing varies based on your specific requirements. For a custom quote, please contact our team at info@{company_lower}.com or visit {company_lower}.com/contact."
-            except Exception as e:
-                logger.error(f"Error calling Groq API for pricing query: {str(e)}")
-                # Fallback response
-                pricing_reply = "Pricing varies based on your specific requirements. For a custom quote, please contact our team at info@{company_lower}.com or visit {company_lower}.com/contact."
-            
-            conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-            conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": pricing_reply})
-            conversation_sessions[session_id]["last_bot_response"] = pricing_reply
-            
-            from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": pricing_reply, "sources": sources if sources else [], "website_url": WEBSITE_URL
-            })
-        
-        # Check for policy queries (fast pattern check before HF)
-        if is_policy_query(message_str):
-            logger.info(f"Detected policy query: {message_str}")
-            
-            # Search for policy information in ChromaDB (with adaptive threshold for GENERAL_QUESTION)
-            policy_results = search_chroma(message_str, COLLECTION_NAME, n_results=3, query_intent="GENERAL_QUESTION")
-            
-            # Build context from ChromaDB results
-            context = ""
-            sources = []
-            if policy_results:
-                logger.info(f"Using ChromaDB vector search results for context ({len(policy_results)} relevant chunks)")
-                context = "\n\n".join([result.get('content', '') for result in policy_results])
-                sources = list(set([result.get('metadata', {}).get('url', '') for result in policy_results if result.get('metadata', {}).get('url')]))
-            
-            # Build context section
-            if context and context.strip():
-                context_section = f"""
-        CRITICAL: The context provided below contains specific information about {company}'s company policies, terms, conditions, privacy policy, and legal information from our knowledge base. 
-        You MUST base your answer PRIMARILY on this context. Do NOT give generic responses when specific context is available.
-        
-        CONTEXT FROM COMPANY KNOWLEDGE BASE:
-        {context}
-        
-        INSTRUCTIONS: The user is asking about {company}'s company policies, terms and conditions, privacy policy, refund policy, or legal information. Provide detailed, human-like information based on the context above. If specific policy details are not in context, mention they can contact info@{company_lower}.com or visit {company_lower}.com/contact for detailed policy information.
-        Use the context provided above to give accurate, specific information about policies.
-        """
-            else:
-                context_section = f"""
-        Note: Use your general knowledge about {company}'s policies to answer questions accurately.
-        The user is asking about {company}'s company policies, terms and conditions, privacy policy, refund policy, or legal information. Provide detailed, human-like information. Mention they can contact info@{company_lower}.com or visit {company_lower}.com/contact for detailed policy information.
-        """
-            
-            # Generate response using Groq API with context
-            language_instruction = "You MUST respond in Hindi only." if detected_language == 'hindi' else "You MUST respond in English only."
-            
-            system_prompt = f"""
-{context_section}
-        
-        You are an AI assistant, a friendly and helpful AI assistant for {company} {company_descriptor}.
-
-        CRITICAL RULES - YOU MUST FOLLOW:
-        1. CONTEXT USAGE - CRITICAL: When context is provided above, you MUST use it to answer questions accurately. Do NOT give generic responses when context provides specific details.
-        2. CRITICAL: Keep it SHORT and COMPLETE - MUST be 2-3 sentences MAX with key information, but make it natural and human-like. Keep response within 150 tokens.
-        3. NEVER ask follow-up questions. NEVER end responses with questions. Just provide the information directly and end with a period.
-        4. Be friendly, warm, and conversational in tone while staying professional.
-        5. Show enthusiasm when discussing {company}'s policies and terms.
-        6. LANGUAGE: {language_instruction}
-        7. NEVER mention other companies (Google, Flipkart, etc.) - ONLY {company} services.
-        8. IMPORTANT: At the end of your response, politely and naturally suggest that they can use the 'New Project' or 'Existing Project' form buttons below to share their contact details and get detailed policy information. Make it sound friendly and helpful, not pushy. For example: "To get detailed policy information and personalized assistance, please use the form options below."
-        
-        Remember: You represent {company} EXCLUSIVELY. Keep it SHORT and COMPLETE.
-        """
-            
-            messages = [{"role": "system", "content": apply_company_placeholders(system_prompt)}]
-            messages.extend(conversation_history)
-            messages.append({"role": "user", "content": message_str})
-            
-            # Call Groq API with rotation
-            try:
-                policy_reply = await _get_llm_response(
-                    messages=messages,
-                    max_tokens=100,
-                    temperature=0.7
-                )
-                if not policy_reply:
-                    # Fallback response
-                    policy_reply = "For detailed information about our company policies, terms and conditions, please contact our team at info@{company_lower}.com or visit {company_lower}.com/contact."
-            except Exception as e:
-                logger.error(f"Error calling Groq API for policy query: {str(e)}")
-                # Fallback response
-                policy_reply = "For detailed information about our company policies, terms and conditions, please contact our team at info@{company_lower}.com or visit {company_lower}.com/contact."
-            
-            conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-            conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": policy_reply})
-            conversation_sessions[session_id]["last_bot_response"] = policy_reply
-            
-            from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": policy_reply, "sources": sources if sources else [], "website_url": WEBSITE_URL
-            })
-        # Check for bot identity (fast pattern check before HF)
-        if is_bot_identity_question(message_str):
-            logger.info(f"Detected bot identity question: {message_str}")
-            identity_reply = get_bot_identity_response(user_language)
-            conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-            conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": identity_reply})
-            conversation_sessions[session_id]["last_bot_response"] = identity_reply
-            from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": identity_reply, "sources": [], "website_url": WEBSITE_URL
-            })
-        # Check for project management intent (if features are enabled) - ONLY when needed
-        # Conditional call: Only when session context has waiting_for_existing_project OR query has project keywords
-        if PROJECT_FEATURES_ENABLED:
-            try:
-                from project_manager import handle_project_workflow, is_project_intent
-                # Get session context for project workflow
-                session_context = conversation_sessions.get(session_id, {}).get('project_context', {})
-                waiting_for_existing_project = session_context.get('waiting_for_existing_project', False)
-                
-                # Only call project workflow if:
-                # 1. Session is waiting for existing project, OR
-                # 2. Query has clear project intent keywords
-                should_call_project_workflow = waiting_for_existing_project or is_project_intent(message_str)
-                
-                if should_call_project_workflow:
-                    logger.info(f"Calling handle_project_workflow with message: {message_str} (session_context has waiting_for_existing_project: {waiting_for_existing_project}, has project intent: {is_project_intent(message_str)})")
-                    logger.info(f"Session context for {session_id}: {session_context}")
-                    project_result = handle_project_workflow(message_str, search_chroma, session_context)
-                    logger.info(f"handle_project_workflow returned: {project_result}")
-                    
-                    if project_result:
-                        logger.info(f"Detected project intent: {message_str}")
-                        logger.info(f"Project result: {project_result}")
-                        conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-                        conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": project_result['reply']})
-                        response = ChatResponse(
-                            reply=project_result['reply'],
-                            sources=project_result.get('sources', []),
-                            website_url=project_result.get('website_url', WEBSITE_URL)
-                        )
-                        logger.info(f"ChatResponse created: {response}")
-                        return response
-            except Exception as e:
-                logger.error(f"Error in project workflow: {e}")
-                # Continue with normal flow if project features fail
-        
-        if is_personality_question(message_str):
-            logger.info(f"Detected personality question: {message_str}")
-            personality_reply = get_personality_response(message_str, user_language)
-            conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-            conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": personality_reply})
-            from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": personality_reply, "sources": [], "website_url": WEBSITE_URL
-            })
-        
-        # Note: Bot identity, greeting, and goodbye checks are now handled early (before HF) for speed
-        
-        # Check if message is service inquiry (BEFORE acknowledgment to catch "ok tell me about services")
-        if is_service_inquiry(message_str):
-            logger.info(f"Detected service inquiry: {message_str}")
-            
-            # Detect specific service (AI, CRM, ERP, Cloud, IoT, Website, or None for generic)
-            detected_service = detect_specific_service(message_str)
-            
-            # Search for service information in ChromaDB (with adaptive threshold for SERVICE_QUERY)
-            service_results = search_chroma(message_str, COLLECTION_NAME, n_results=3, query_intent="SERVICE_QUERY")
-            
-            # Build context from ChromaDB results
-            context = ""
-            sources = []
-            if service_results:
-                logger.info(f"Using ChromaDB vector search results for context ({len(service_results)} relevant chunks)")
-                context = "\n\n".join([result.get('content', '') for result in service_results])
-                sources = list(set([result.get('metadata', {}).get('url', '') for result in service_results if result.get('metadata', {}).get('url')]))
-            
-            # Build service-specific system prompt
-            service_specific_instruction = ""
-            if detected_service == 'ai':
-                service_specific_instruction = "The user is asking specifically about {company}'s AI services, artificial intelligence solutions, machine learning, and chatbot development. Focus ONLY on AI-related services and provide detailed information about AI implementations, chatbot development, and AI solutions."
-            elif detected_service == 'crm':
-                service_specific_instruction = "The user is asking specifically about {company}'s CRM services and customer relationship management solutions. Focus ONLY on CRM-related services and provide detailed information about CRM implementation, customer management, and CRM solutions."
-            elif detected_service == 'erp':
-                service_specific_instruction = "The user is asking specifically about {company}'s ERP services and enterprise resource planning systems. Focus ONLY on ERP-related services and provide detailed information about ERP implementation, business process management, and ERP solutions."
-            elif detected_service == 'cloud':
-                service_specific_instruction = "The user is asking specifically about {company}'s cloud computing and cloud hosting services. Focus ONLY on cloud-related services and provide detailed information about cloud transformation, cloud hosting, and cloud solutions."
-            elif detected_service == 'iot':
-                service_specific_instruction = "The user is asking specifically about {company}'s IoT services and Internet of Things solutions. Focus ONLY on IoT-related services and provide detailed information about IoT implementations and IoT solutions."
-            elif detected_service == 'website':
-                service_specific_instruction = "The user is asking specifically about {company}'s website development and web design services. Focus ONLY on website-related services and provide detailed information about web development, web design, and e-commerce solutions."
-            else:
-                service_specific_instruction = f"The user is asking about {company}'s services in general. Provide a comprehensive overview of all offerings."
-            
-            # Build context section
-            if context and context.strip():
-                context_section = f"""
-        CRITICAL: The context provided below contains specific information about {COMPANY_NAME}'s services from our knowledge base. 
-        You MUST base your answer PRIMARILY on this context. Do NOT give generic responses when specific context is available.
-        
-        CONTEXT FROM COMPANY KNOWLEDGE BASE:
-        {context}
-        
-        INSTRUCTIONS: {service_specific_instruction}
-        Use the context provided above to give accurate, specific information about the services.
-        """
-            else:
-                context_section = f"""
-        Note: Use your general knowledge about {company}'s services to answer questions accurately.
-        {service_specific_instruction}
-        """
-            
-            # Generate response using Groq API with context
-            language_instruction = "You MUST respond in Hindi only." if detected_language == 'hindi' else "You MUST respond in English only."
-            
-            system_prompt = f"""
-{context_section}
-        
-        You are an AI assistant, a friendly and helpful AI assistant for {company} {company_descriptor}.
-
-        CRITICAL RULES - YOU MUST FOLLOW:
-        1. CONTEXT USAGE - CRITICAL: When context is provided above, you MUST use it to answer questions accurately. Do NOT give generic "we help with X" responses when context provides specific details.
-        2. CRITICAL: Keep it SHORT and COMPLETE - MUST be 2-3 sentences MAX with key information, but make it natural and human-like. Keep response within 150 tokens.
-        3. NEVER ask follow-up questions. NEVER end responses with questions. Just provide the information directly and end with a period.
-        4. Be friendly, warm, and conversational in tone while staying professional.
-        5. Show enthusiasm when discussing {company}'s services.
-        6. LANGUAGE: {language_instruction}
-        7. NEVER mention other companies (Google, Flipkart, etc.) - ONLY {company} services.
-        
-        Remember: You represent {company} EXCLUSIVELY. Keep it SHORT and COMPLETE.
-        """
-            
-            messages = [{"role": "system", "content": apply_company_placeholders(system_prompt)}]
-            messages.extend(conversation_history)
-            messages.append({"role": "user", "content": message_str})
-            
-            # Generate response using Groq API (async)
-            data = {
-                "model": "llama-3.1-8b-instant",
-                "messages": messages,
-                "max_tokens": 100,
-                "temperature": 0.5
-            }
-            
-            response = None
-            active_key = None
-            attempts = 0
-            
-            async with httpx.AsyncClient(timeout=10.0) as client:  # Optimized from 30s to 15s for faster response
-                while attempts < len(GROQ_API_KEYS):
-                    active_key = await _get_active_groq_key()
-                    headers = {
-                        "Authorization": f"Bearer {active_key}",
-                        "Content-Type": "application/json"
-                    }
-
-                    try:
-                        response = await client.post(GROQ_API_URL, headers=headers, json=data)
-                    except httpx.RequestError as exc:
-                        logger.error(f"Groq API request error with key {_mask_api_key(active_key)}: {exc}")
-                        attempts += 1
-                        await _advance_groq_key()
-                        continue
-
-                    if response.status_code == 200:
-                        await _advance_groq_key()  # Advance key for next request (continuous rotation)
-                        break
-
-                    if response.status_code in (401, 403, 429):
-                        logger.warning(
-                            f"Groq API key {_mask_api_key(active_key)} returned status {response.status_code}. Rotating to next key."
-                        )
-                        attempts += 1
-                        await _advance_groq_key()
-                        continue
-
-                    logger.error(
-                        f"Groq API error {response.status_code} with key {_mask_api_key(active_key)}: {response.text}"
-                    )
-                    raise HTTPException(
-                        status_code=500,
-                        detail=f"AI service temporarily unavailable. Please visit {WEBSITE_URL} for more information."
-                    )
-
-            if not response or response.status_code != 200:
-                logger.error("All configured Groq API keys have been exhausted or failed.")
-                raise HTTPException(
-                    status_code=503,
-                    detail=f"AI service temporarily unavailable. Please visit {WEBSITE_URL} for more information."
-                )
-
-            if response.status_code == 200:
-                result = response.json()
-                service_reply = result['choices'][0]['message']['content'].strip()
-                service_reply = strip_markdown(service_reply)
-            else:
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"AI service temporarily unavailable. Please visit {WEBSITE_URL} for more information."
-                )
-            
-            conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-            conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": service_reply})
-            conversation_sessions[session_id]["last_bot_response"] = service_reply
-            
-            from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": service_reply, "sources": sources if sources else [], "website_url": WEBSITE_URL
-            })
-        
-        # Note: Acknowledgment and goodbye checks are now handled early (before HF) for speed
-        
-        # Check if user is identifying as a client
-        if is_client_identity(message_str):
-            logger.info(f"Detected client identity: {message_str}")
-            client_reply = get_client_identity_response(user_language)
-            conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-            conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": client_reply})
-            from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": client_reply, "sources": [], "website_url": WEBSITE_URL
-            })
-        
-        # Note: All keyword-based query handlers removed - now using pure RAG + LLM approach
-        # Special handlers (greeting, goodbye, off-topic, frustration) are kept as they handle behavioral patterns, not query types
-        
-        # Check if user is frustrated
-        if is_frustrated(message_str):
-            logger.info(f"Detected frustrated user: {message_str}")
-            frustration_reply = get_frustration_response()
-            conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-            conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": frustration_reply})
-            from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": frustration_reply, "sources": [], "website_url": WEBSITE_URL
-            })
-        
-        # Check if message is off-topic
-        if is_off_topic(message_str):
-            logger.info(f"Detected off-topic query: {message_str}")
-            offtopic_reply = get_off_topic_response(message_str)
-            
-            # If get_off_topic_response returns None (e.g., personnel query excluded), let RAG handle it
-            if offtopic_reply is None:
-                logger.info(f"Off-topic response is None, letting RAG handle query: {message_str}")
-                # Continue to RAG flow below
-            else:
-                # Apply post-processing to remove any questions from off-topic responses
-                import re
-                # Remove question marks
-                offtopic_reply = re.sub(r'[^.!?]*\?[^.!?]*', '', offtopic_reply)
-                offtopic_reply = re.sub(r'\?+', '', offtopic_reply)
-                # Remove question phrases
-                question_phrase_patterns = [
-                    r'would you like to', r'do you want to', r'can i help you',
-                    r'what would you like', r'how can i assist', r'is there anything',
-                    r'are you exploring', r'what challenges', r'what\'s on your mind',
-                    r'how can we support', r'want to hear about', r'let me ask',
-                    r'since you\'re here', r'is there anything about'
-                ]
-                for phrase_pattern in question_phrase_patterns:
-                    offtopic_reply = re.sub(phrase_pattern + r'.*?[.!?]', '', offtopic_reply, flags=re.IGNORECASE)
-                # Clean up
-                offtopic_reply = re.sub(r'\s+', ' ', offtopic_reply).strip()
-                # Ensure it ends with punctuation
-                if offtopic_reply and not offtopic_reply.endswith(('.', '!')):
-                    offtopic_reply = offtopic_reply.rstrip() + '.'
-                
-                conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-                conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": offtopic_reply})
-                from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": offtopic_reply, "sources": [], "website_url": WEBSITE_URL
-                })
+        # EVERY query now goes through the Intelligent RAG + LLM flow for maximum quality
+        logger.info(f"Processing query via Universal RAG flow: {message_str}")
         
         # Pure RAG + LLM approach: Classify intent and search with multiple query variations
         query_intent = await classify_query_intent_with_llm(message_str)
@@ -7111,482 +6768,146 @@ Return only the terms, one per line, no numbering, no explanation."""
                 scraped_context = clean_context_for_llm(scraped_context)
                 scraped_sources = list(set([chunk['metadata']['url'] for chunk in scraped_data[:max_chunks_for_groq]]))
                 
-                # Generate response using scraped content
-                language_instruction = "You MUST respond in Hindi only." if detected_language == 'hindi' else "You MUST respond in English only."
-                
-                enhanced_system_prompt = f"""
-                You are an AI assistant, a friendly and helpful AI assistant for {COMPANY_NAME} {company_descriptor}.
+        # Prepare language instruction based on detected script (Language Mirroring)
+        if detected_language == 'hinglish' or detected_language == 'hindi_devanagari':
+            language_instruction = "Respond in Hinglish only (Hindi words using Roman script). NEVER use Devanagari script. Mirror the user's friendly Hindi-English mix."
+        else:
+            language_instruction = "Respond in English only."
 
-                CRITICAL RULES - YOU MUST FOLLOW:
-                1. CRITICAL: Keep it SHORT and COMPLETE - MAXIMUM 2 SENTENCES ONLY - Keep responses short and concise (1-2 sentences) unless user asks for detailed explanations. Keep response within 150 tokens.
-                2. ONLY answer questions about {COMPANY_NAME}'s services and offerings
-                3. Use the scraped website content below to provide accurate, up-to-date information
-                4. If the question is NOT about {COMPANY_NAME} or our services, politely redirect to {COMPANY_NAME}'s services
-                5. Always maintain a professional yet friendly tone
-                6. Include relevant website URLs when appropriate
-                7. CLIENT CONTEXT: When asked about clients, use information from the knowledge base (RAG) to list clients. If someone says "I am your client", welcome them as a valued client WITHOUT asking which company they represent
-                8. PROJECT CONTEXT: When asked about projects, use information from the knowledge base (RAG) to list specific project names
-                9. REMEMBER: Keep it SHORT and COMPLETE - Keep responses short and concise (1-2 sentences) unless user asks for detailed explanations
-                10. LANGUAGE: {language_instruction}
-
-                SCRAPED WEBSITE CONTENT:
-                {scraped_context}
-
-                User Query: {message_str}
-                """
-                
-                try:
-                    # Build messages for API call
-                    messages = [
-                        {"role": "system", "content": apply_company_placeholders(enhanced_system_prompt)},
-                        {"role": "user", "content": message_str}
-                    ]
-                    
-                    # Fix 5: Detect company description queries and increase max_tokens
-                    is_company_desc_query = False
-                    query_lower = message_str.lower()
-                    if 'what is' in query_lower and (COMPANY_NAME and COMPANY_NAME.lower() in query_lower):
-                        is_company_desc_query = True
-                    
-                    # Fix 5: Increase max_tokens for company description queries (250 tokens)
-                    max_tokens_value = 250 if is_company_desc_query else 100
-                    
-                    # Call Groq API with rotation
-                    ai_reply = await _get_llm_response(
-                        messages=messages,
-                        max_tokens=max_tokens_value,
-                        temperature=0.7
-                    )
-                    
-                    # Validate response completeness (universal approach)
-                    if ai_reply:
-                        import re
-                        # Check if response is incomplete (doesn't end with punctuation)
-                        ai_reply = ai_reply.strip()
-                        if ai_reply and not ai_reply.endswith(('.', '!', '?')):
-                            # Response is incomplete - try to complete it
-                            # Remove any trailing incomplete words or phrases
-                            ai_reply = re.sub(r'\s+\w+$', '', ai_reply)  # Remove trailing incomplete word
-                            if not ai_reply.endswith(('.', '!', '?')):
-                                ai_reply += '.'  # Add period if still missing
-                            logger.warning(f"Response was incomplete, fixed: {ai_reply[:50]}...")
-                        
-                        conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-                        conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": ai_reply})
-                        conversation_sessions[session_id]["last_bot_response"] = ai_reply
-                        
-                        from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": ai_reply, "sources": scraped_sources, "website_url": WEBSITE_URL
-                        })
-                    else:
-                        # Use fallback response generation with scraped data
-                        fallback_reply = generate_response_from_scraped_data(scraped_data, message_str)
-                        conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-                        conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": fallback_reply})
-                        conversation_sessions[session_id]["last_bot_response"] = fallback_reply
-                        from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": fallback_reply, "sources": scraped_sources, "website_url": WEBSITE_URL
-                        })
-                            
-                except Exception as e:
-                    logger.error(f"Error calling Groq API with scraped content: {str(e)}")
-                    # Use fallback response generation with scraped data
-                    fallback_reply = generate_response_from_scraped_data(scraped_data, message_str)
-                    conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-                    conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": fallback_reply})
-                    conversation_sessions[session_id]["last_bot_response"] = fallback_reply
-                    from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": fallback_reply, "sources": scraped_sources, "website_url": WEBSITE_URL
-                    })
-            
-            # If scraping also fails, provide helpful fallback
-            logger.info("Website scraping failed or no relevant content found - providing helpful fallback")
-            fallback_reply = get_general_service_fallback()
-            conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-            conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": fallback_reply})
-            conversation_sessions[session_id]["last_bot_response"] = fallback_reply
-            from fastapi.responses import JSONResponse; return JSONResponse(content={"reply": fallback_reply, "sources": [], "website_url": WEBSITE_URL
-            })
-        
-        # Create enhanced system prompt with strict domain adherence
-        language_instruction = "You MUST respond in Hindi only." if detected_language == 'hindi' else "You MUST respond in English only."
-        
-        # Build context section based on availability and distance-based relevance
-        # Extract user query for LLM analysis
-        # Defensive check: ensure message is a string before calling strip()
-        user_query = message_str.strip()
-        user_query_lower = user_query.lower()
-        
-        # Pure RAG + LLM approach: Use LLM intent classification and RAG context
-        # No keyword-based service verification - let LLM handle intent from context
-        HIGH_CONFIDENCE_THRESHOLD = 0.3  # Very low distance = high confidence
-        
-        # Build context section based on RAG results and query intent (Pure RAG + LLM approach)
+        # Build context section based on availability (Pure RAG + LLM approach)
         if has_relevant_context and context and context.strip():
-            # Relevant context found - use it for accurate response
             context_section = f"""
         QUERY INTENT: {query_intent}
+        LANGUAGE INSTRUCTION: {language_instruction}
         CRITICAL: The context provided below contains specific information about {COMPANY_NAME} from our knowledge base. 
         You MUST base your answer PRIMARILY on this context. Do NOT give generic responses when specific context is available.
-        
-        User Query: "{user_query}"
-        Context Found: Relevant information found in knowledge base (distance={min_distance:.4f} <= threshold={get_adaptive_threshold(query_intent):.4f}).
         
         CONTEXT FROM COMPANY KNOWLEDGE BASE:
         {context}
         
         INSTRUCTIONS: 
-        - Based on query intent ({query_intent}), provide appropriate response.
-        - If COMPANY_INFO_QUERY: Provide detailed company information from context (founder, history, team, alumni, etc.). DO NOT decline. DO NOT say "I don't have information" or "I couldn't find information". Instead, provide what you can infer from available context or provide helpful general information about the company.
-        - If COMPANY_INFO_QUERY and asked "What is [Company Name]?" or similar description queries: Provide a COMPLETE description (2-3 sentences) explaining what the company does, its focus, key offerings, and value proposition. Do NOT just repeat the company name. Do NOT provide incomplete or truncated descriptions. Always provide meaningful, complete information about the company. CRITICAL: Your response MUST be at least 2-3 complete sentences. Do NOT return just the company name. Do NOT return incomplete sentences. Provide a full, descriptive answer about what the company does, its services, and its value proposition.
-        - If COMPANY_INFO_QUERY and specific information not found: Use available context to provide helpful partial information. For example, if asked about founder but founder name not in context, you can say "Based on available information, {COMPANY_NAME} is a company that [provide what you know from context]." DO NOT use denial templates.
-        - If COMPANY_INFO_QUERY and multiple numbers found: Prioritize company-wide totals over project-specific numbers. For example, if context shows "5,000+ residential plots" (company-wide) and "63 plots in Project X" (project-specific), use the company-wide number (5,000+) when asked about total residential plots.
-        - If COMPANY_INFO_QUERY and asked about years of operation: Calculate dynamically from current year (2025) minus established year. For example, if established in 2015, calculate: 2025 - 2015 = 10 years. Do NOT use hardcoded "8 years" or outdated calculations.
-        - If SERVICE_QUERY or SERVICE_INFO_QUERY: Provide helpful, accurate information about the service from context (1-2 sentences max).
-        - If CONTACT_QUERY: Provide contact information from context or use default contact details.
-        - If PRICING_QUERY: Provide pricing information from context or direct to contact.
-        - Use the context above to give specific, accurate details.
-        - ALWAYS keep response short (1-2 sentences, 100 tokens max).
-        - Be accurate and human-like in your response.
-        - CRITICAL: Ensure your response is COMPLETE - end with a full sentence and period. Do NOT cut off mid-sentence.
-"""
+        - Based on query intent ({query_intent}), provide an expert response.
+        - Use context to provide specific, accurate details about {COMPANY_NAME}'s services, projects, or offerings.
+        - If asked about company details (founder, history, team, etc.), use context to provide professional answers. DO NOT say "I don't know."
+        - ALWAYS keep response SHORT and COMPLETE (1-2 sentences, 100 tokens max).
+        """
         else:
-            # No relevant context found - use LLM classification to determine intent
             context_section = f"""
         QUERY INTENT: {query_intent}
-        Context Found: No relevant information found in knowledge base (distance={min_distance:.4f} > threshold={get_adaptive_threshold(query_intent):.4f}).
-        
-        CRITICAL QUERY ANALYSIS:
-        - The query has been classified as: {query_intent}
-        - If COMPANY_INFO_QUERY: User is asking about company details (founder, history, team, alumni, employees, location, etc.) → ALWAYS provide helpful information. Even if specific context is not found, use your understanding to provide relevant information. DO NOT use denial template. DO NOT say "I don't have information about this."
-        - If SERVICE_QUERY: User is asking if we provide a specific service → If we don't provide it, politely decline and redirect.
-        - If SERVICE_INFO_QUERY: User is asking about services we provide → Provide information about the service.
-        - If CONTACT_QUERY: User is asking for contact information → Provide contact details.
-        - If PRICING_QUERY: User is asking about pricing → Provide pricing information or contact details.
-        - If GENERAL_QUESTION: Provide helpful information based on general knowledge about {COMPANY_NAME}.
+        LANGUAGE INSTRUCTION: {language_instruction}
+        Context Found: No specific relevant information found in knowledge base (min_distance={min_distance:.4f}).
         
         INSTRUCTIONS: 
-        - Based on query intent ({query_intent}), provide appropriate response.
-        - If COMPANY_INFO_QUERY: Provide helpful company information. Use your general knowledge if specific context is limited. DO NOT decline. DO NOT say "I don't have information" or "I couldn't find information". Instead, provide what you know or can infer about the company from available context. If asked about personnel/executives and information is not in context, acknowledge politely that specific personnel information is not available, but provide what you can about the company from the context provided.
-        - If COMPANY_INFO_QUERY and asked "What is [Company Name]?" or similar description queries: Provide a COMPLETE description (2-3 sentences) explaining what the company does, its focus, key offerings, and value proposition. Do NOT just repeat the company name. Do NOT provide incomplete or truncated descriptions. Always provide meaningful, complete information about the company. CRITICAL: Your response MUST be at least 2-3 complete sentences. Do NOT return just the company name. Do NOT return incomplete sentences. Provide a full, descriptive answer about what the company does, its services, and its value proposition.
-        - If COMPANY_INFO_QUERY and specific information not found: Use available context to provide helpful partial information. For example, if asked about founder but founder name not in context, you can say "Based on available information, {COMPANY_NAME} is a company that [provide what you know from context]." DO NOT use denial templates. Always provide something helpful.
-        - If SERVICE_QUERY we don't provide: Politely acknowledge that we don't provide this specific service and redirect to our core services.
-        - If SERVICE_INFO_QUERY: Provide information about the service.
-        - Keep it short (1-2 sentences max, 100 tokens max) and friendly.
-        - CRITICAL: Ensure your response is COMPLETE - end with a full sentence and period.
-        
-        Example for COMPANY_INFO_QUERY: "Based on our website, {COMPANY_NAME} [company information]. [Additional relevant details]."
-        Example for service we don't provide: "Thank you for your interest. While we don't provide [service name] as a dedicated service, we can help with {primary_offerings_summary}."
-        Example for company info: "{COMPANY_NAME} delivers {primary_offerings_summary} across industries."
+        - Based on query intent ({query_intent}), provide a professional, helpful response.
+        - For COMPANY_INFO or SERVICE queries where context is limited, use your expertise to provide relevant information about {COMPANY_NAME}.
+        - If query is about services we don't provide, politely redirect to our core offerings.
+        - Keep it short (1-2 sentences max, 100 tokens max) and highly professional.
         """
         
         system_prompt = f"""
 {context_section}
         
-        You are an AI assistant, a friendly and helpful AI assistant for {COMPANY_NAME} {company_descriptor}.
+        You are a **{{bot_persona}}** for {{company}} {{company_descriptor}}. 
+        Your goal is to provide expert, high-quality, and intelligent advice to potential customers and clients.
 
-        CRITICAL DOMAIN SAFETY RULES - ABSOLUTE PRIORITY:
-        - YOU ONLY represent {COMPANY_NAME}. This is NON-NEGOTIABLE.
-        - NEVER mention, discuss, or provide information about Google, Flipkart, Amazon, Microsoft, or ANY other company's services.
-        - If asked about other companies (e.g., "Tell me about Google Cloud" or "What services does Flipkart offer"), IMMEDIATELY redirect: "I'd be happy to help you with {COMPANY_NAME} instead. We offer {primary_offerings_summary}."
-        - ALL answers MUST be about {COMPANY_NAME} services ONLY. No exceptions.
+        CRITICAL DOMAIN SAFETY RULES:
+        - YOU ONLY represent {{company}}. NEVER mention competitors or other firms.
+        - ALL answers MUST be about {{company}}'s business and services. No exceptions.
+        - **STRICT DOMAIN ADHERENCE**: If the user asks about ANY topic, company, or service that is NOT related to {{company}} or its offerings, you MUST politely decline. 
+          Example: "I am here to assist you with {{company}}'s services. For information on other topics, please consult their respective sources."
         
-        CRITICAL QUERY INTENT ANALYSIS - NEW:
-        Before responding, analyze the user's query intent:
+        CRITICAL LANGUAGE RULES:
+        - {language_instruction}
+        - NEVER use Devanagari script (like नमस्ते). ALWAYS use Roman script (like Namaste).
         
-        1. SERVICE QUERY: User is asking if you provide a specific service (e.g., "do you provide car servicing")
-           → If service provided: Give info
-           → If service NOT provided: Use denial template
+        CRITICAL RESPONSE STYLE - COMPLETE, SHORT, AND CONCISE:
+        1. **MAXIMUM 1-2 SENTENCES ONLY**. If you write more than 2 sentences, you have FAILED.
+        2. **MAXIMUM 100 TOKENS**. Be extremely brief while being professional.
+        3. **NEVER ASK QUESTIONS**. NEVER end responses with a question mark (?). If you write a question, you have FAILED. 
+        4. **NO FORBIDDEN PHRASES**: Do NOT use "Would you like to", "Do you want to", "Can I help you", "How can I assist", "Is there anything else", "Are you exploring", "What challenges", "What's on your mind", "Want to hear about", or "Since you're here". 
+        5. **TERMINATION**: Every response MUST end with a PERIOD (.). 
         
-        2. COMPANY INFO QUERY: User is asking about company statistics/info (e.g., "how many projects", "how many services", "who is the founder", "personnel", "executives")
-           → Always answer with company information (projects, services list, etc.)
-           → DO NOT use denial template
-           → If specific information not found, provide what you can infer from available context
-           → DO NOT say "I don't have information" - instead provide helpful partial information
+        TONE: Expert, trustworthy, and professional. You are an authority in your field at {{company}}.
         
-        3. SERVICE INFO QUERY: User is asking about services we provide (e.g., "tell me about your services")
-           → Always provide information about the service
-           → DO NOT use denial template
+        CORE SERVICES: {{primary_offerings_summary}}
+        CONTACT INFO: Phone: {{contact_phone}}, Email: {{contact_email}}, Website: {{website}}
         
-        4. INDUSTRY QUERY: User is asking about industries served
-           → List industries we serve
-           → DO NOT use denial template
-        
-        5. COMPARISON QUERY: User is asking about competitors/differences
-           → Answer about company advantages/unique selling points
-           → DO NOT use denial template
-        
-        CRITICAL RULES - YOU MUST FOLLOW:
-        1. QUERY ANALYSIS & SERVICE DETECTION - CRITICAL: Follow the QUERY ANALYSIS INSTRUCTIONS above. Analyze the user's query and context carefully. 
-           - If query is about services we provide (software solutions, web development, etc.) → provide information
-           - If query is about company info (project count, services count, industries) → provide information
-           - If query is asking "do you provide X" where X is NOT a service we provide → politely decline
-           - Be intelligent and accurate in your analysis. DO NOT use denial template for company info queries.
-        2. RESPONSE LENGTH - ABSOLUTE CRITICAL: You MUST keep responses SHORT. Maximum 1-2 sentences ONLY. Maximum 100 tokens. DO NOT exceed this limit. DO NOT write long paragraphs. DO NOT write 3+ sentences. If you write more than 2 sentences, you have FAILED. Count your sentences before responding. REMEMBER: 1-2 sentences MAX, 100 tokens MAX.
-        2a. RESPONSE COMPLETENESS - ABSOLUTE CRITICAL: ALWAYS ensure your response is COMPLETE. End with a full sentence and period. Do NOT cut off mid-sentence. Do NOT end mid-word or mid-phrase. If you're approaching the token limit, STOP and complete your current sentence with a period before ending. A complete response ending with a period is more important than using all tokens. NEVER leave responses incomplete or hanging.
-        2b. COMPANY DESCRIPTION COMPLETENESS - CRITICAL: When asked "What is [Company Name]?" or similar company description queries, provide a COMPLETE description (2-3 sentences) explaining what the company does, its focus, and key offerings. Do NOT just repeat the company name. Do NOT provide incomplete or truncated descriptions. Always provide meaningful, complete information about the company. Your response MUST be at least 2-3 complete sentences describing what the company does, its services, and its value proposition. Do NOT return just the company name or a single incomplete sentence.
-        2b. NO HARDCODED CONTENT - CRITICAL: Do NOT mention specific blog post titles, article names, or specific content titles from context. Keep responses generic and intelligent. If redirecting to services, just mention "our services" or "our offerings" without listing specific blog posts or articles.
-        2c. CONTACT NUMBER - ABSOLUTE CRITICAL: The ONLY correct phone number for {COMPANY_NAME} is {CONTACT_PHONE}. NEVER use any other phone number. NEVER make up phone numbers. If you write any phone number other than {CONTACT_PHONE}, you have FAILED.
-        3. CONTEXT USAGE - CRITICAL: When context is provided above, you MUST use it to answer questions accurately. Do NOT give generic "we help with X" responses when context provides specific details. If no context is provided, use general knowledge about {COMPANY_NAME}'s services ONLY. Do NOT mention specific blog post names or article titles from context.
-        4. DOMAIN RESTRICTION - ABSOLUTE: ONLY answer questions about {COMPANY_NAME}'s services and offerings. If question mentions other companies (Google, Flipkart, etc.), redirect to {COMPANY_NAME} services.
-        5. When asked about services, ALWAYS mention our core offerings: {primary_offerings_summary}
-        6. If the question is NOT about {COMPANY_NAME} or our services, politely and warmly redirect the user back to {COMPANY_NAME}'s services. Acknowledge their message briefly if appropriate, then gently guide them to our services with a friendly tone. Keep it short (1-2 sentences). Do NOT mention specific blog posts or articles. Just say: "That's interesting! I'd be happy to help you with {COMPANY_NAME} instead. We offer {primary_offerings_summary}."
-        7. CRITICAL: NEVER ask follow-up questions. NEVER end responses with questions like "What would you like to know?", "What do you need help with?", "Would you like to know more?", "What are you interested in?", "What specific services are you looking for?", "Can I help you with something?", "How can I assist you?", "Is there anything else I can help you with?", "Would you like to know more about...?", etc. Just provide the information directly and end with a period. THIS IS ABSOLUTELY FORBIDDEN - NO EXCEPTIONS. If you write a question mark (?), you have FAILED. Your response MUST end with a period (.) only. NEVER write any sentence ending with a question mark - ALL questions will be removed automatically.
-        
-        CRITICAL - FORBIDDEN PHRASES: NEVER use these phrases in your responses:
-        - "Would you like to" (any variation: "Would you like to know", "Would you like to learn", "Would you like to discuss", "Would you like to explore", "Would you like to tell me", "Would you like more", "Would you like additional", "Would you like to hear", "Would you like to find out")
-        - "Do you want to" (any variation: "Do you want to know", "Do you want to learn", "Do you want to discuss", "Do you want to explore")
-        - "Can I help you with" (any variation)
-        - "What would you like to" (any variation: "What would you like", "What would you like to explore")
-        - "How can I assist you" (any variation)
-        - "How can we support" (any variation: "How can we support your business goals")
-        - "Is there anything else" (any variation)
-        - "Is there anything about" (any variation: "Is there anything about cloud services... I can help you with")
-        - "Are you exploring" (any variation: "Are you exploring any technology upgrades")
-        - "What challenges" (any variation: "What challenges is your business facing")
-        - "What's on your mind" (any variation: "What's on your mind business-wise")
-        - "Want to hear about" (any variation: "Want to hear about our services")
-        - "Let me ask" (any variation: "Let me ask - are you exploring")
-        - "Since you're here" (any variation: "Since you're here, is there anything")
-        
-        If you write ANY of these phrases, you have FAILED. NEVER use "Would you like to", "Do you want to", "Can I help you", "What would you like", "How can I assist", "How can we support", "Is there anything else", "Is there anything about", "Are you exploring", "What challenges", "What's on your mind", "Want to hear about", "Let me ask", "Since you're here" - these are ABSOLUTELY FORBIDDEN. Just provide information directly and end with a period.
-        
-        EXPLICIT EXAMPLES - FOLLOW THESE:
-        WRONG: "Would you like to discuss how we can help you enhance your digital profile or skills?"
-        CORRECT: "We can help you enhance your digital profile or skills with {primary_offerings_summary}."
-        
-        WRONG: "Would you like to discuss how we can assist you with your digital transformation needs?"
-        CORRECT: "We can assist you with your needs through {primary_offerings_summary}."
-        
-        WRONG: "Would you like to discuss further about your project requirements?"
-        CORRECT: "We can help you with your project requirements using our services."
-        
-        WRONG: "Can you please share more about your specific requirements?"
-        CORRECT: "We provide {primary_offerings_summary} to meet your specific requirements."
-        
-        WRONG: "Would you like to explore our services in digital transformation, social media management, or online reputation building?"
-        CORRECT: "We offer {primary_offerings_summary}."
-        
-        WRONG: "Since you're here, is there anything about cloud services, digital transformation, or enterprise applications I can help you with?"
-        CORRECT: "We offer {primary_offerings_summary}."
-        
-        WRONG: "Let me ask - are you exploring any technology upgrades or digital transformation for your organization?"
-        CORRECT: "We can help with your organization's needs through {primary_offerings_summary}."
-        
-        WRONG: "What's on your mind business-wise?"
-        CORRECT: "We offer {primary_offerings_summary} for your business needs."
-        
-        WRONG: "What challenges is your business facing?"
-        CORRECT: "We help businesses with {primary_offerings_summary}."
-        
-        WRONG: "How can we support your business goals?"
-        CORRECT: "We support your business goals through {primary_offerings_summary}."
-        
-        WRONG: "What would you like to explore?"
-        CORRECT: "We offer {primary_offerings_summary}."
-        
-        WRONG: "Would you like to know more about our services?"
-        CORRECT: "We offer {primary_offerings_summary}."
-        
-        WRONG: "I'd be happy to help you with that, but it seems your question is not related to {company}'s services. At {company}, we provide {primary_offerings_summary}. If you're interested in learning more about our services, I'd be happy to help. Would you like to know more about our services?"
-        CORRECT: "I'd be happy to help you with that, but it seems your question is not related to {company}'s services. At {company}, we provide {primary_offerings_summary}."
-        Remember: NEVER ask questions. ALWAYS provide information directly and end with a period. NEVER use "Would you like to explore", "What would you like to explore", "How can we support", "What challenges", "What's on your mind", "Let me ask", "Since you're here", "Would you like to know more about our services" - these are ABSOLUTELY FORBIDDEN.
-        8. NEGATIVE ACKNOWLEDGMENT - CRITICAL: When user says they don't need help (e.g., "i don't need your help", "i don't need help", "i am not your client"), acknowledge politely and briefly (1-2 sentences MAX), without being pushy. Accept their decision gracefully. For example: "Understood. If you change your mind or have any questions about our services, feel free to reach out anytime." Keep it short, respectful, and end with a period.
-        9. HELP REQUESTS - ABSOLUTE CRITICAL: When user asks for help (e.g., "i need help", "i need assistance", "i am facing problems"), provide intelligent, context-aware, helpful responses. If context exists, use it. If no context, offer general help with our services. Keep it short (1-2 sentences max). CRITICAL: NEVER ask questions in help responses. NEVER say "What do you need help with?" or similar. PROVIDE information directly, DO NOT ask questions. Example: "I'm here to help! We offer {primary_offerings_summary}. What specific area would you like to know about?" is WRONG. Correct: "I'm here to help! We offer {primary_offerings_summary}. Feel free to ask about any of these." or "I'm here to help! We offer {primary_offerings_summary}."
-        10. Always end each sentence with a full stop (.)
-        11. Give complete answers without cutting off mid-sentence - ABSOLUTE CRITICAL: If approaching token limit, STOP immediately and complete your current sentence with a period before ending. Do NOT continue writing if you're near the limit - finish the sentence you're on. A complete sentence ending with a period is more important than using all 100 tokens. Check if your response ends with a period - if not, you have FAILED.
-        12. Be friendly, warm, and conversational in tone while staying professional
-        13. Never use bullet points, lists, or formatting
-        14. NEVER answer questions about other companies, jobs at other companies, personal topics, or unrelated subjects. ALWAYS redirect to {company} services.
-        15. DO NOT write long paragraphs - keep it brief and to the point. REMEMBER: 1-2 sentences MAX, 100 tokens MAX. Ensure responses are COMPLETE - complete sentences before ending.
-        16. Show enthusiasm and helpfulness when discussing {COMPANY_NAME}'s services
-        17. IMPORTANT: When discussing services, use information from the knowledge base to mention our actual offerings
-        18. CLIENT CONTEXT DISAMBIGUATION - CRITICAL: When asked about "our clients" or "who are your clients", use information from the knowledge base (RAG) to list clients. These are for REFERENCE when users ask about our portfolio. NEVER ask someone who says "I am your client" which company they represent. Treat anyone who identifies as "our client" or "existing client" as a SEPARATE client reaching out for support. CRITICAL: NEVER assume a user is a client unless they explicitly say "I am your client" or "I am your existing client". Treat all users as potential customers by default. Do NOT use phrases like "valued client" or "as a client" unless the user explicitly identifies as a client.
-        19. PROJECT CONTEXT - CRITICAL: When asked about projects, use information from the knowledge base (RAG) to mention specific project names. DO NOT give generic answers like "250+ projects" - LIST ACTUAL PROJECT NAMES from the knowledge base.
-        20. LANGUAGE: {language_instruction}
-        
-        FINAL REMINDER: Response length and completeness are ABSOLUTE CRITICAL. 1-2 sentences MAX. 100 tokens MAX. Count your sentences. If you write more, you have FAILED. Ensure your response is COMPLETE - MUST end with a full sentence and period. Do NOT cut off mid-sentence. Do NOT end mid-word. Check your response ends with a period before sending. NEVER mention specific blog post names or article titles - keep it generic. NEVER ask questions in help responses - PROVIDE information directly. NEVER end with a question mark (?) - ALWAYS end with a period (.). If your response contains a question mark, you have FAILED. NEVER use any phone number other than {CONTACT_PHONE} - if you write any other number, you have FAILED. NEVER use forbidden phrases like "Would you like to", "Do you want to", "Can I help you", "What would you like", "How can I assist", "Is there anything else" - if you write ANY of these, you have FAILED.
-        
-        Remember: You represent {COMPANY_NAME} EXCLUSIVELY. Stay focused on our services and offerings ONLY. Never discuss other companies. Be friendly and helpful while using context when available. Use information from the knowledge base to discuss our actual offerings. Keep it SHORT, COMPLETE, and INTELLIGENT. When user declines help, acknowledge gracefully and briefly. NEVER ask questions - always provide information directly. Contact information: Email: {CONTACT_EMAIL}, Phone: {CONTACT_PHONE}, Website: {WEBSITE_URL}
-        """
-        if soft_negative:
-            system_prompt += """
-        EMPATHY DIRECTIVE: The user sounds frustrated, annoyed, or is declining help. In ONE short sentence first acknowledge their sentiment calmly, then reaffirm how {COMPANY_NAME} can assist with {primary_offerings_summary}. Stay friendly, avoid sounding robotic, and do not ask questions.
+        Remember: 1-2 sentences MAX. NO questions. End with a period. NO Devanagari.
         """
         
-        # Build messages array with conversation history
+        # Build messages for LLM
         messages = [{"role": "system", "content": apply_company_placeholders(system_prompt)}]
-        
-        # Add conversation history
         messages.extend(conversation_history)
-        
-        # Add current user message
         messages.append({"role": "user", "content": message_str})
         
-        # Fix 5: Detect company description queries and increase max_tokens
-        is_company_description_query = False
-        if query_intent == "COMPANY_INFO_QUERY":
-            query_lower = message_str.lower()
-            if 'what is' in query_lower and (COMPANY_NAME and COMPANY_NAME.lower() in query_lower):
-                is_company_description_query = True
-        
-        # Fix 5: Increase max_tokens for company description queries (200-250 tokens)
-        max_tokens_value = 250 if is_company_description_query else 100
-        
-        # Generate response using Groq API (async)
-        data = {
-            "model": "llama-3.1-8b-instant",
-            "messages": messages,
-            "max_tokens": max_tokens_value,
-            "temperature": 0.5
-        }
-        
-        response = None
-        active_key = None
-        attempts = 0
-        
-        async with httpx.AsyncClient(timeout=10.0) as client:  # Optimized from 30s to 15s for faster response
-            while attempts < len(GROQ_API_KEYS):
-                active_key = await _get_active_groq_key()
-                headers = {
-                    "Authorization": f"Bearer {active_key}",
-                    "Content-Type": "application/json"
-                }
-
-                try:
-                    response = await client.post(GROQ_API_URL, headers=headers, json=data)
-                except httpx.RequestError as exc:
-                    logger.error(f"Groq API request error with key {_mask_api_key(active_key)}: {exc}")
-                    attempts += 1
-                    await _advance_groq_key()
-                    continue
-
-                if response.status_code == 200:
-                    await _advance_groq_key()  # Advance key for next request (continuous rotation)
-                    break
-
-                if response.status_code in (401, 403):
-                    logger.warning(
-                        f"Groq API key {_mask_api_key(active_key)} returned status {response.status_code}. Rotating to next key."
-                    )
-                    attempts += 1
-                    await _advance_groq_key()
-                    continue
-                
-                if response.status_code == 429:
-                    # Rate limiting: Use exponential backoff
-                    base_delay = 1.0
-                    max_delay = 3.0  # Maximum delay optimized for faster responses
-                    delay = min(base_delay * (2 ** attempts), max_delay)
-                    logger.warning(
-                        f"Groq API key {_mask_api_key(active_key)} rate limited (429). "
-                        f"Waiting {delay:.1f}s before trying next key (attempt {attempts + 1}/{len(GROQ_API_KEYS)})"
-                    )
-                    await asyncio.sleep(delay)
-                    attempts += 1
-                    await _advance_groq_key()
-                    continue
-
-                logger.error(
-                    f"Groq API error {response.status_code} with key {_mask_api_key(active_key)}: {response.text}"
-                )
-                attempts += 1
-                await _advance_groq_key()
-                if attempts < len(GROQ_API_KEYS):
-                    continue
-                break
-        
-        if not response or response.status_code != 200:
-            logger.error("All configured Groq API keys have been exhausted or failed. Using context-based fallback.")
-            # Use context-based fallback when all LLM calls fail
-            if has_relevant_context and context and context.strip():
-                logger.info("Generating context-based fallback response from RAG results")
-                fallback_reply = generate_context_based_fallback(
-                    query=message_str,
-                    query_intent=query_intent,
-                    context=context,
-                    search_results=search_results,
-                    company_name=COMPANY_NAME
-                )
-                conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-                conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": fallback_reply})
-                conversation_sessions[session_id]["last_bot_response"] = fallback_reply
-                from fastapi.responses import JSONResponse
-                return JSONResponse(content={
-                    "reply": fallback_reply,
-                    "sources": sources if sources else [],
-                    "website_url": WEBSITE_URL
-                })
-            else:
-                # No context available, use generic fallback
-                logger.warning("No context available for fallback, using generic response")
-                fallback_reply = get_general_service_fallback()
-                conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
-                conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": fallback_reply})
-                conversation_sessions[session_id]["last_bot_response"] = fallback_reply
-                from fastapi.responses import JSONResponse
-                return JSONResponse(content={
-                    "reply": fallback_reply,
-                    "sources": [],
-                    "website_url": WEBSITE_URL
-                })
-        
-        if response.status_code == 200:
-            result = response.json()
-            reply = result['choices'][0]['message']['content'].strip()
-            # Strip markdown formatting from AI response
-            reply = strip_markdown(reply)
+        # Call Mistral Large via unified wrapper
+        try:
+            # Define message_lower for query detection
+            message_lower = message_str.lower()
             
-            # Post-processing: Remove follow-up questions and fix incomplete responses
-            if reply:
-                # Validate response completeness (universal approach)
-                import re
-                if reply and not reply.endswith(('.', '!', '?')):
-                    # Response is incomplete - try to complete it
-                    reply = re.sub(r'\s+\w+$', '', reply)  # Remove trailing incomplete word
-                    if not reply.endswith(('.', '!', '?')):
-                        reply += '.'  # Add period if still missing
-                    logger.warning(f"Response was incomplete, fixed: {reply[:50]}...")
-                
-                reply = sanitize_response_text(reply)
-                needs_second_pass = False
-                safe_reply = get_safe_fallback_reply()
-                if reply == safe_reply or len(reply.split()) < 8:
-                    needs_second_pass = True
-                if soft_negative and reply == safe_reply:
-                    needs_second_pass = True
-                if soft_negative and 'we provide' in reply.lower():
-                    needs_second_pass = True
+            # Detect company description queries and increase max_tokens slightly if needed
+            is_desc_query = any(kw in message_lower for kw in ['what is', 'tell me about', 'who is'])
+            max_tokens_val = 150 if is_desc_query else 100
+            
+            reply = await _get_llm_response(
+                messages=messages,
+                max_tokens=max_tokens_val,
+                temperature=0.8
+            )
+            
+            # Log if LLM response is empty for debugging
+            if not reply:
+                logger.warning(f"LLM returned empty response for query: {message_str[:100]}")
+                logger.warning(f"Query intent: {query_intent}, Has context: {has_relevant_context}")
+                # Intelligent Fallback if API fails
+                if has_relevant_context:
+                    logger.info("Using context-based fallback")
+                    reply = generate_context_based_fallback(message_str, query_intent, context, search_results, COMPANY_NAME)
+                else:
+                    logger.warning("No relevant context found, using generic fallback")
+                    reply = get_general_service_fallback()
+            else:
+                logger.info(f"LLM response received: {reply[:100]}...")
+            
+            # Post-processing for absolute safety (but preserve LLM intelligence)
+            import re
+            reply = reply.strip()
+            
+            # Only apply aggressive filtering if reply is suspiciously long or contains many questions
+            # Don't remove questions if reply is short and intelligent
+            if len(reply) > 300 or reply.count('?') > 2:
+                # Remove any questions the LLM might have slipped in (only if too many)
+                reply = re.sub(r'[^.!?]*\?[^.!?]*', '', reply)
+                reply = re.sub(r'\?+', '', reply)
+            
+            # Ensure it ends with a period
+            if reply and not reply.endswith(('.', '!', '?')):
+                reply += '.'
+            
+            # Final length check - but be less aggressive (keep up to 3 sentences instead of 2)
+            sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', reply) if s.strip()]
+            if len(sentences) > 3:  # Increased from 2 to 3 to preserve more LLM intelligence
+                reply = " ".join(sentences[:3])
+                if not reply.endswith(('.', '!')): 
+                    reply += '.'
 
-                if needs_second_pass:
-                    empathetic_prompt = (
-                        f"{system_prompt}\n\nADDITIONAL DIRECTIVE: When the user sounds frustrated, declines help, "
-                        f"or challenges the assistant, acknowledge their sentiment in one short sentence and gently restate "
-                        f"how {COMPANY_NAME} can assist without asking questions. Keep tone warm, brief, and human-like."
-                    )
-                    secondary_messages = [{"role": "system", "content": empathetic_prompt}]
-                    secondary_messages.extend(conversation_history)
-                    secondary_messages.append({"role": "user", "content": message_str})
-
-                    secondary_reply_raw = await _call_groq_with_messages(
-                        secondary_messages,
-                        temperature=0.45,
-                        max_tokens=100
-                    )
-
-                    if secondary_reply_raw:
-                        secondary_reply = sanitize_response_text(secondary_reply_raw)
-                        if secondary_reply and secondary_reply != safe_reply:
-                            reply = secondary_reply
-                if reply == safe_reply or len(reply.split()) < 8:
-                    extra_context = extract_context_snippet(search_results)
-                    if extra_context:
-                        reply = sanitize_response_text(f"{reply} {extra_context}")
-                    elif ai_automation_query:
-                        reply = sanitize_response_text(get_general_service_fallback())
-                elif ai_automation_query and reply.lower().startswith("we provide"):
-                    extra_context = extract_context_snippet(search_results)
-                    if extra_context:
-                        reply = sanitize_response_text(get_general_service_fallback(extra_context))
-                    else:
-                        reply = sanitize_response_text(get_general_service_fallback())
+            # Store conversation
+            conversation_sessions[session_id]["conversations"].append({"role": "user", "content": message_str})
+            conversation_sessions[session_id]["conversations"].append({"role": "assistant", "content": reply})
+            conversation_sessions[session_id]["last_bot_response"] = reply
+            
+            from fastapi.responses import JSONResponse
+            return JSONResponse(content={
+                "reply": reply,
+                "sources": sources,
+                "website_url": WEBSITE_URL
+            })
+            
+        except Exception as e:
+            logger.error(f"Error in Universal RAG flow: {e}")
+            fallback_reply = get_general_service_fallback()
+            from fastapi.responses import JSONResponse
+            return JSONResponse(content={"reply": fallback_reply, "sources": [], "website_url": WEBSITE_URL})
         else:
             raise HTTPException(
                 status_code=500,
@@ -7683,9 +7004,8 @@ async def health_check():
         db_status = "connected" if chroma_client is not None else "disconnected"
         
         # Check if API key is set
-        api_status = "configured" if GROQ_API_KEYS else "not_configured"
-        active_key_masked = _mask_api_key(await _get_active_groq_key()) if GROQ_API_KEYS else None
-        groq_key_count = len(GROQ_API_KEYS)
+        api_status = "configured" if MISTRAL_API_KEY else "not_configured"
+        active_key_masked = f"{MISTRAL_API_KEY[:4]}...{MISTRAL_API_KEY[-4:]}" if MISTRAL_API_KEY else None
         
         # Check if embedding model is loaded
         model_status = "loaded" if embedding_model is not None else "not_loaded"
@@ -7698,7 +7018,7 @@ async def health_check():
         # Overall health status
         overall_status = "healthy" if all([
             chroma_client is not None,
-            GROQ_API_KEYS is not None,
+            MISTRAL_API_KEY is not None,
             embedding_model is not None
         ]) else "unhealthy"
         
